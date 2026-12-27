@@ -137,16 +137,20 @@ async fn civitai_resume_verifies_hash_before_replacing_destination() {
     std::fs::write(&dest, b"old").unwrap();
     std::fs::write(&part, b"x").unwrap();
     assert!(matches!(
-        crate::run(cli.clone()).await,
+        crate::run(&cli, Events::default(), &mut Summary::default()).await,
         Err(Error::HashMismatch(_))
     ));
     assert_eq!(std::fs::read(&dest).unwrap(), b"old");
     assert!(!part.exists());
     std::fs::write(&part, b"a").unwrap();
-    crate::run(cli.clone()).await.unwrap();
+    crate::run(&cli, Events::default(), &mut Summary::default())
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
     assert!(!part.exists());
-    crate::run(cli).await.unwrap();
+    crate::run(&cli, Events::default(), &mut Summary::default())
+        .await
+        .unwrap();
     server.abort();
 }
 
@@ -286,6 +290,8 @@ async fn parallel_redirect_strips_cross_origin_auth_and_retries_503() {
         1,
         4,
         true,
+        Events::default(),
+        &mut Summary::default(),
     )
     .await
     .unwrap();
@@ -363,6 +369,8 @@ async fn parallel_resume_continues_from_existing_part_file() {
         1,
         3,
         true,
+        Events::default(),
+        &mut Summary::default(),
     )
     .await
     .unwrap();
@@ -416,6 +424,8 @@ async fn resume_rejects_server_ignoring_range_and_preserves_part() {
         1,
         4,
         true,
+        Events::default(),
+        &mut Summary::default(),
     )
     .await
     .unwrap_err();
@@ -473,7 +483,16 @@ async fn wrong_range_total_preserves_partial_file() {
             probe_size: false,
         },
     };
-    let result = download_all(http, vec![file], 1, 1, true).await;
+    let result = download_all(
+        http,
+        vec![file],
+        1,
+        1,
+        true,
+        Events::default(),
+        &mut Summary::default(),
+    )
+    .await;
     server.await.unwrap();
     assert!(matches!(result, Err(Error::InvalidRange(_))));
     assert!(!destination.exists());

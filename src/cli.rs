@@ -48,6 +48,12 @@ pub struct Cli {
     pub dry_run: bool,
     #[arg(long)]
     pub json: bool,
+    /// Stream newline-delimited JSON events without prompting
+    #[arg(long, value_parser = ["jsonl"], conflicts_with_all = ["json", "interactive"])]
+    pub events: Option<String>,
+    /// Progress snapshot interval, e.g. 5s or 500ms (default 1s)
+    #[arg(long, requires="events", value_parser=parse_interval)]
+    pub progress_interval: Option<std::time::Duration>,
     #[arg(long)]
     pub quiet: bool,
     /// Force interactive selection prompt
@@ -97,6 +103,21 @@ impl Repo {
     }
 }
 
+fn parse_interval(value: &str) -> std::result::Result<std::time::Duration, String> {
+    let millis = if let Some(ms) = value.strip_suffix("ms") {
+        ms.parse().ok()
+    } else {
+        value
+            .strip_suffix('s')
+            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|v| v.checked_mul(1000))
+    };
+    millis
+        .filter(|n| *n > 0)
+        .map(std::time::Duration::from_millis)
+        .ok_or_else(|| "expected a positive duration like 5s or 500ms".into())
+}
+
 fn parse_positive_usize(value: &str) -> std::result::Result<usize, String> {
     match value.parse() {
         Ok(0) | Err(_) => Err("must be a positive integer".into()),
@@ -114,6 +135,21 @@ mod tests {
         assert_eq!(c.jobs, None);
         assert_eq!(c.parts, None);
         assert_eq!(c.output, PathBuf::from("."));
+    }
+    #[test]
+    fn event_options() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["wdl", "a/b"].into_iter().chain(args.iter().copied()))
+        };
+        assert_eq!(
+            parse(&["--events", "jsonl", "--progress-interval", "5s"])
+                .unwrap()
+                .progress_interval,
+            Some(std::time::Duration::from_secs(5))
+        );
+        assert!(parse(&["--events", "jsonl", "--json"]).is_err());
+        assert!(parse(&["--events", "jsonl", "--progress-interval", "0ms"]).is_err());
+        assert!(parse(&["--progress-interval", "5s"]).is_err());
     }
     #[test]
     fn rejects_bad_repo() {

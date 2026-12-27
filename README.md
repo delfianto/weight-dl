@@ -8,8 +8,7 @@ symlinks, manifests, or persistent metadata.
 
 ### Build from source
 
-Source builds require Rust 1.100.1 or later. The executable is now `wdl`.
-Update scripts that invoke `hfdl` or `hfd`.
+Source builds require Rust 1.100.1 or later.
 
 ```sh
 git clone https://github.com/delfianto/weight-dl.git
@@ -20,15 +19,15 @@ cargo install --path .
 
 ### Arch Linux (x86_64)
 
-Download the [weight-dl v0.6 Arch package](https://github.com/delfianto/weight-dl/releases/download/v0.6/weight-dl-0.6.0-1-x86_64.pkg.tar.zst)
-and install it with
+Download the x86_64 package from [GitHub Releases](https://github.com/delfianto/weight-dl/releases/latest).
+From the download directory, run the following command with the downloaded filename.
 
 ```sh
-sudo pacman -U ./weight-dl-0.6.0-1-x86_64.pkg.tar.zst
+sudo pacman -U "./weight-dl-<version>-1-x86_64.pkg.tar.zst"
 ```
 
-The package installs `/usr/bin/wdl`. To build the package from the verified
-source archive, run `makepkg -si` in the `arch/` directory of the `v0.6` checkout.
+The package installs `/usr/bin/wdl`. To build it yourself, check out the matching
+tag and run `makepkg -si` in the `arch/` directory.
 
 ## Usage
 
@@ -114,6 +113,42 @@ A resumed response must match the requested start, end and total byte count.
 A server that ignores a range can serve a fresh download in one stream.
 When resuming, wdl leaves the existing prefix intact and reports an error
 instead. Parallel downloads use up to 32 concurrent range reads across jobs.
+
+### Streaming progress for agents
+
+```sh
+wdl owner/model --events jsonl
+wdl owner/model --events jsonl --progress-interval 5s
+```
+
+Read stdout one line at a time. Each line is a flushed JSON object. Event mode
+disables prompts and terminal bars, works with `--quiet`, and conflicts with
+`--interactive` and `--json`. Use `--json` alone for the existing single plan.
+Supply a positive integer in seconds or milliseconds for the snapshot interval.
+The default is 1s per active file. Lifecycle events are immediate.
+
+```jsonl
+{"event":"discovery_started"}
+{"event":"plan","files":[{"id":0,"remote":"model.bin","destination":"./model.bin","size":8000000}],"total_bytes":8000000}
+{"event":"file_started","id":0,"name":"model.bin","total_bytes":8000000,"resumed_bytes":2000000}
+{"event":"progress","id":0,"downloaded_bytes":5000000,"total_bytes":8000000,"bytes_per_sec":3000000,"eta_seconds":1}
+{"event":"progress","id":0,"downloaded_bytes":8000000,"total_bytes":8000000,"bytes_per_sec":3000000,"eta_seconds":0}
+{"event":"file_completed","id":0,"bytes":8000000}
+{"event":"completed","downloaded":1,"skipped":0,"failed":0,"dry_run":false,"elapsed_seconds":2.1}
+```
+
+- Match interleaved events by plan `id`. Unknown sizes and totals are `null`
+  until probed. A dry run ends after the plan with a zero-count summary.
+- Replace each file's previous byte count with `downloaded_bytes`. It includes
+  the resumed prefix and can decrease when a failed range is discarded.
+  The average rate excludes the prefix. ETA is `null` without a rate.
+- `retry` gives the request's `attempt` and `delay_ms`. A final progress
+  snapshot can precede `verifying` (SHA-256) and the atomic rename.
+  Wait for `file_completed` or `file_skipped` before using a file.
+- `file_failed` carries an error `code`. Other files continue. The final
+  `completed` counts include failures. A fatal setup error ends with `error`
+  and a code. Check the exit status and require a successful summary.
+  Argument parsing errors go to stderr before streaming begins.
 
 ## Configuration
 

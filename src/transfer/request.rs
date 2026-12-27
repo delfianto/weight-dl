@@ -1,6 +1,7 @@
 //! Retry policy and validation shared by single and parallel transfers.
 use crate::{
     error::{Error, Result},
+    events::Events,
     http::Http,
     plan::PlannedFile,
 };
@@ -13,16 +14,26 @@ use tokio::time::sleep;
 
 const MAX_RETRIES: u32 = 4;
 
-#[derive(Default)]
-pub(super) struct Retries(u32);
+pub(super) struct Retries {
+    attempt: u32,
+    events: Events,
+}
 
 impl Retries {
+    pub(super) fn new(events: Events) -> Self {
+        Self { attempt: 0, events }
+    }
     async fn wait(&mut self) -> bool {
-        if self.0 >= MAX_RETRIES {
+        if self.attempt >= MAX_RETRIES {
             return false;
         }
-        sleep(Duration::from_millis(250 << self.0)).await;
-        self.0 += 1;
+        let delay = 250u64 << self.attempt;
+        self.events.file(
+            "retry",
+            serde_json::json!({"attempt":self.attempt+1,"delay_ms":delay}),
+        );
+        sleep(Duration::from_millis(delay)).await;
+        self.attempt += 1;
         true
     }
 
@@ -78,8 +89,8 @@ fn content_range(response: &Response) -> Option<&str> {
     response.headers().get(CONTENT_RANGE)?.to_str().ok()
 }
 
-pub(super) async fn probe_size(http: &Http, file: &PlannedFile) -> Result<u64> {
-    let response = Retries::default()
+pub(super) async fn probe_size(http: &Http, file: &PlannedFile, events: Events) -> Result<u64> {
+    let response = Retries::new(events)
         .send(http, &file.download.url, Some("bytes=0-0".into()))
         .await?;
     http.check_download(&response, &file.remote)?;

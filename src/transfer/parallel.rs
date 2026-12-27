@@ -1,8 +1,8 @@
 //! Concurrent range reads with ordered writes so every saved prefix can resume.
 use super::{
     Error, Http, MAX_PARALLEL_CHUNK_SIZE, MIN_PARALLEL_CHUNK_SIZE, PROGRESS_BATCH_BYTES, Path,
-    PlannedFile, ProgressBar, Response, Result, Retries, Semaphore, download_single,
-    open_part_writer, request,
+    PlannedFile, Progress, Response, Result, Retries, Semaphore, download_single, open_part_writer,
+    request,
 };
 use futures_util::{StreamExt, stream};
 use reqwest::{StatusCode, Url};
@@ -15,15 +15,15 @@ pub(super) async fn download(
     part: &Path,
     parts: usize,
     permits: &Semaphore,
-    bar: &ProgressBar,
+    progress: &Progress,
 ) -> Result<()> {
     let mut ranges = split_chunk_ranges(offset, file.size, parts).peekable();
     let &(start, end) = ranges.peek().expect("nonempty remaining file");
     if end == file.size - 1 {
-        return download_single(http, file, offset, part, bar, None).await;
+        return download_single(http, file, offset, part, progress, None).await;
     }
     let permit = permits.acquire().await.expect("range semaphore open");
-    let mut retries = Retries::default();
+    let mut retries = Retries::new(progress.events);
     let response = retries
         .send(
             http,
@@ -33,7 +33,7 @@ pub(super) async fn download(
         .await?;
     if response.status() == StatusCode::OK && offset == 0 {
         drop(permit);
-        return download_single(http, file, offset, part, bar, Some(response)).await;
+        return download_single(http, file, offset, part, progress, Some(response)).await;
     }
     request::validate(http, &response, file, start, end)?;
     let resolved = response.url().clone();
@@ -50,10 +50,19 @@ pub(super) async fn download(
                     None => (
                         None,
                         permits.acquire().await.expect("range semaphore open"),
-                        Retries::default(),
+                        Retries::new(progress.events),
                     ),
                 };
-                fetch_chunk(http, file, resolved, (start, end), response, retries, bar).await
+                fetch_chunk(
+                    http,
+                    file,
+                    resolved,
+                    (start, end),
+                    response,
+                    retries,
+                    progress,
+                )
+                .await
             }
         })
         .buffered(parts);
@@ -77,7 +86,7 @@ async fn fetch_chunk(
     (start, end): (u64, u64),
     mut initial: Option<Response>,
     mut retries: Retries,
-    bar: &ProgressBar,
+    progress: &Progress,
 ) -> Result<Vec<u8>> {
     let original = &file.download.url;
     let mut target = resolved;
@@ -98,10 +107,10 @@ async fn fetch_chunk(
             request::validate(http, &r, file, start, end)?;
             r
         };
-        match read_chunk_bytes(response, &file.remote, end - start + 1, bar).await {
+        match read_chunk_bytes(response, &file.remote, end - start + 1, progress).await {
             Ok(bytes) => return Ok(bytes),
             Err((e, reported)) => {
-                bar.dec(reported);
+                progress.bar.dec(reported);
                 if !retries.retry_body(&e).await {
                     return Err(e);
                 }
@@ -114,7 +123,7 @@ async fn read_chunk_bytes(
     response: Response,
     remote: &str,
     expected: u64,
-    bar: &ProgressBar,
+    progress: &Progress,
 ) -> std::result::Result<Vec<u8>, (Error, u64)> {
     let mut buf = Vec::with_capacity(expected as usize);
     let mut body = response.bytes_stream();
@@ -126,7 +135,7 @@ async fn read_chunk_bytes(
             Ok(bytes) => bytes,
             Err(err) => {
                 if pending_progress > 0 {
-                    bar.inc(pending_progress);
+                    progress.bar.inc(pending_progress);
                     reported_progress += pending_progress;
                 }
                 return Err((err.into(), reported_progress));
@@ -145,14 +154,14 @@ async fn read_chunk_bytes(
         buf.extend_from_slice(&chunk);
         pending_progress += chunk.len() as u64;
         if pending_progress >= PROGRESS_BATCH_BYTES {
-            bar.inc(pending_progress);
+            progress.bar.inc(pending_progress);
             reported_progress += pending_progress;
             pending_progress = 0;
         }
     }
 
     if pending_progress > 0 {
-        bar.inc(pending_progress);
+        progress.bar.inc(pending_progress);
         reported_progress += pending_progress;
     }
 

@@ -9,6 +9,7 @@ use std::io::IsTerminal;
 pub fn can_prompt(cli: &Cli) -> bool {
     !cli.dry_run
         && !cli.json
+        && cli.events.is_none()
         && !cli.quiet
         && !cli.yes
         && std::io::stdin().is_terminal()
