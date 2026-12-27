@@ -31,9 +31,7 @@ pub enum Error {
         second: String,
         name: String,
     },
-    #[error(
-        "Hub returned 401/403 for `{0}`; pass --token, set HF_TOKEN, or run `hf auth login` (the repository may be gated)"
-    )]
+    #[error("{0}")]
     Unauthorized(String),
     #[error("Hub repository or revision was not found: `{0}`")]
     NotFound(String),

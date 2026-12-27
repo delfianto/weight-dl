@@ -111,3 +111,53 @@ fn fatal_errors_are_structured_and_redacted() {
     let last: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
     assert_eq!(last["event"], "error");
 }
+
+#[test]
+fn dataset_transfer_reports_gate_after_public_listing() {
+    let dir = std::env::temp_dir().join(format!("wdl-gate-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let tree = r#"[{"type":"file","path":"data/train.parquet","size":10},{"type":"file","path":"README.md","size":1}]"#;
+        write!(
+            accept(&listener),
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{tree}",
+            tree.len()
+        )
+        .unwrap();
+        write!(
+            accept(&listener),
+            "HTTP/1.1 403 Forbidden\r\nX-Error-Code: GatedRepo\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_wdl"))
+        .args([
+            "org/data",
+            "--repo-type",
+            "dataset",
+            "--repo-dir",
+            "-e",
+            "*.md",
+            "-y",
+            "--endpoint",
+            &endpoint,
+            "--output",
+        ])
+        .arg(&dir)
+        .env_remove("HF_TOKEN")
+        .env_remove("HUGGING_FACE_HUB_TOKEN")
+        .env("HF_HOME", &dir)
+        .env("XDG_CONFIG_HOME", &dir)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("403 Forbidden"), "{message}");
+    assert!(message.contains("data/train.parquet"));
+    assert!(message.contains(&format!("{endpoint}/datasets/org/data ")));
+    assert!(message.contains("request access"));
+    server.join().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

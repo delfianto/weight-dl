@@ -271,7 +271,7 @@ async fn parallel_redirect_strips_cross_origin_auth_and_retries_503() {
         "unit_test_tok",
     ])
     .unwrap();
-    let http = Http::connect(&endpoint, cli.token, Provider::HuggingFace).unwrap();
+    let http = Http::connect(&endpoint, cli.token, Provider::test_hub()).unwrap();
 
     download_all(
         http,
@@ -350,7 +350,7 @@ async fn parallel_resume_continues_from_existing_part_file() {
 
     let endpoint = format!("http://{addr}");
     let cli = Cli::try_parse_from(["wdl", "owner/repo", "--endpoint", &endpoint]).unwrap();
-    let http = Http::connect(&endpoint, cli.token, Provider::HuggingFace).unwrap();
+    let http = Http::connect(&endpoint, cli.token, Provider::test_hub()).unwrap();
 
     download_all(
         http,
@@ -405,7 +405,7 @@ async fn resume_rejects_server_ignoring_range_and_preserves_part() {
 
     let endpoint = format!("http://{addr}");
     let cli = Cli::try_parse_from(["wdl", "owner/repo", "--endpoint", &endpoint]).unwrap();
-    let http = Http::connect(&endpoint, cli.token, Provider::HuggingFace).unwrap();
+    let http = Http::connect(&endpoint, cli.token, Provider::test_hub()).unwrap();
 
     let err = download_all(
         http,
@@ -472,7 +472,7 @@ async fn wrong_range_total_preserves_partial_file() {
         assert_eq!(parse_range_header(&headers, 4), Some((2, 3)));
         socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/5\r\nContent-Length: 2\r\n\r\ncd").await.unwrap();
     });
-    let http = Http::connect(&endpoint, None, Provider::HuggingFace).unwrap();
+    let http = Http::connect(&endpoint, None, Provider::test_hub()).unwrap();
     let file = PlannedFile {
         remote: "weights.bin".into(),
         size: 4,

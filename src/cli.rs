@@ -2,15 +2,25 @@ use crate::error::{Error, Result};
 use clap::Parser;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RepoType {
+    Model,
+    Dataset,
+    Space,
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "wdl",
     version,
-    about = "Download Hugging Face and Civitai model files directly"
+    about = "Download Hugging Face repository files and Civitai models directly"
 )]
 pub struct Cli {
     /// Hugging Face OWNER/REPO, Civitai model ID, civitai:ID or Civitai URL
     pub repo: RepoArg,
+    /// Hugging Face repository type (datasets and Spaces select all files by default)
+    #[arg(long, value_enum, default_value = "model")]
+    pub repo_type: RepoType,
     #[arg(short, long, default_value = ".")]
     pub output: PathBuf,
     /// Use OUTPUT/OWNER/REPO or OUTPUT/civitai/VERSION_ID
@@ -131,6 +141,7 @@ mod tests {
     #[test]
     fn defaults() {
         let c = Cli::try_parse_from(["wdl", "a/b"]).unwrap();
+        assert_eq!(c.repo_type, RepoType::Model);
         assert_eq!(c.revision, "main");
         assert_eq!(c.jobs, None);
         assert_eq!(c.parts, None);

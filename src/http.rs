@@ -50,7 +50,7 @@ impl Http {
         })
     }
     pub fn status_error(&self, status: StatusCode, subject: &str) -> Error {
-        self.provider.status_error(status, subject)
+        self.provider.status_error(&self.endpoint, status, subject)
     }
     pub fn check_download(&self, response: &reqwest::Response, remote: &str) -> Result<()> {
         if !response.status().is_success() {
@@ -79,7 +79,7 @@ mod tests {
     use super::*;
     #[test]
     fn scopes_auth_to_endpoint_origin() {
-        let hub = Http::connect("https://huggingface.co", None, Provider::HuggingFace).unwrap();
+        let hub = Http::connect("https://huggingface.co", None, Provider::test_hub()).unwrap();
         assert!(hub.is_endpoint_origin(
             &Url::parse("https://huggingface.co/o/r/resolve/main/a.gguf").unwrap()
         ));

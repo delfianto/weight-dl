@@ -3,7 +3,7 @@ mod civitai;
 mod huggingface;
 
 use crate::{
-    cli::{Cli, Repo},
+    cli::{Cli, Repo, RepoType},
     config::Config,
     error::{Error, Result},
     http::Http,
@@ -20,6 +20,11 @@ pub struct Discovery {
 pub async fn discover(cli: &Cli, config: &Config, can_prompt: bool) -> Result<Discovery> {
     // Try provider-specific references before the default OWNER/REPO syntax.
     if let Some(reference) = civitai::parse(&cli.repo.0)? {
+        if cli.repo_type != RepoType::Model {
+            return Err(Error::Civitai(
+                "--repo-type dataset and space require a Hugging Face repository",
+            ));
+        }
         return civitai::discover(reference, cli, config, can_prompt).await;
     }
     if cli.repo.0.contains("://") {
@@ -28,23 +33,41 @@ pub async fn discover(cli: &Cli, config: &Config, can_prompt: bool) -> Result<Di
     huggingface::discover(cli, config).await
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Provider {
-    HuggingFace,
+    HuggingFace(RepoType, Repo),
     Civitai,
 }
 
 impl Provider {
-    pub fn status_error(self, status: StatusCode, subject: &str) -> Error {
+    #[cfg(test)]
+    pub fn test_hub() -> Self {
+        Self::HuggingFace(
+            RepoType::Model,
+            Repo {
+                owner: "owner".into(),
+                name: "repo".into(),
+            },
+        )
+    }
+
+    pub fn status_error(
+        &self,
+        endpoint: &reqwest::Url,
+        status: StatusCode,
+        subject: &str,
+    ) -> Error {
         match self {
-            Self::HuggingFace => huggingface::status_error(status, subject),
+            Self::HuggingFace(kind, repo) => {
+                huggingface::status_error(endpoint, *kind, repo, status, subject)
+            }
             Self::Civitai => civitai::status_error(status),
         }
     }
 
-    pub fn check_download(self, response: &Response) -> Result<()> {
+    pub fn check_download(&self, response: &Response) -> Result<()> {
         match self {
-            Self::HuggingFace => Ok(()),
+            Self::HuggingFace(..) => Ok(()),
             Self::Civitai => civitai::check_download(response),
         }
     }
@@ -77,13 +100,14 @@ mod tests {
 
     #[test]
     fn authentication_errors_use_the_selected_provider() {
+        let endpoint = reqwest::Url::parse("https://example.org").unwrap();
         let status = StatusCode::FORBIDDEN;
         assert!(matches!(
-            Provider::HuggingFace.status_error(status, "file"),
+            Provider::test_hub().status_error(&endpoint, status, "file"),
             Error::Unauthorized(_)
         ));
         assert!(matches!(
-            Provider::Civitai.status_error(status, "file"),
+            Provider::Civitai.status_error(&endpoint, status, "file"),
             Error::Civitai(_)
         ));
     }

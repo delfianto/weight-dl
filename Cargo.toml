@@ -1,11 +1,11 @@
 [package]
 name = "weight-dl"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT"
 repository = "https://github.com/delfianto/weight-dl"
-description = "A small flat-file downloader for Hugging Face and Civitai model artifacts"
+description = "A small flat-file downloader for Hugging Face repositories and Civitai models"
 
 [features]
 default = ["rustls-tls"]

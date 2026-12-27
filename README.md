@@ -1,7 +1,7 @@
 # weight-dl
 
-`wdl` downloads model files from Hugging Face and Civitai directly into the
-directory where you want to use them.
+`wdl` downloads Hugging Face models, datasets and Spaces, plus Civitai models,
+directly into the directory where you want to use them.
 
 ## Design goals
 
@@ -52,7 +52,7 @@ wdl black-forest-labs/FLUX.1-dev-FP8
 # writes ./flux1-dev-fp8.safetensors
 ```
 
-By default wdl selects `.safetensors`, `.gguf`, `.bin`, `.pt`, `.pth`, `.ckpt`,
+For model repositories (the default), wdl selects `.safetensors`, `.gguf`, `.bin`, `.pt`, `.pth`, `.ckpt`,
 and `.onnx` files, plus shard index companions such as
 `.safetensors.index.json`, and writes their basenames into the output directory.
 
@@ -75,6 +75,24 @@ refuses basename collisions; use `--repo-dir` to write to
 `<output>/<owner>/<repo>/` while preserving remote directories. Use `-y` /
 `--yes` to skip interactive selection and download all matching artifacts.
 
+#### Datasets and Spaces
+
+Pass `--repo-type dataset` or `--repo-type space` with the same `OWNER/REPO`
+syntax. Both select all files by default, including documentation and code.
+Use `--repo-dir` to preserve directories and `--dry-run` to preview large datasets.
+
+```sh
+wdl org/dataset --repo-type dataset --repo-dir --dry-run
+wdl org/dataset --repo-type dataset --repo-dir -i '*.parquet' -e 'test/**'
+wdl org/demo --repo-type space --repo-dir -o spaces
+```
+
+These commands download files as stored in the repository. They do not run
+Space code or convert dataset formats. Use separate output roots if different
+repository types share an owner and name.
+
+#### Authentication and gated repositories
+
 Authentication resolves in order: `--token`, `HF_TOKEN` (or legacy
 `HUGGING_FACE_HUB_TOKEN`), `huggingface_token` in `wdl.toml`, and the official
 Hugging Face CLI token file (`$HF_TOKEN_PATH`, `$HF_HOME/token`,
@@ -82,6 +100,14 @@ Hugging Face CLI token file (`$HF_TOKEN_PATH`, `$HF_HOME/token`,
 `--endpoint` for a compatible Hub endpoint. Downloads resume from local `.part`
 files when the server validates byte ranges, and completed same-size files are
 skipped.
+
+- **401** — Check for a missing or expired token. To use your existing
+  `hf auth login` session, remove a stale `huggingface_token` from
+  `~/.config/wdl.toml` and clear any token overrides.
+- **403** — Check token read permissions. For a gated repository, open the
+  repository link in the error while signed in as the token's owner. Accept
+  the terms or request access and retry after approval. A successful
+  `--dry-run` only confirms that the file listing was accessible.
 
 ### Civitai
 

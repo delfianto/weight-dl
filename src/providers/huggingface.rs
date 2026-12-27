@@ -1,7 +1,7 @@
 //! Hugging Face tree discovery and resolve URLs.
 use super::{Discovery, Provider};
 use crate::{
-    cli::{Cli, Repo},
+    cli::{Cli, Repo, RepoType},
     config::{self, Config},
     error::{Error, Result},
     http::Http,
@@ -19,31 +19,57 @@ struct TreeEntry {
     size: Option<u64>,
 }
 
-fn api_url(endpoint: &Url, repo: &Repo, revision: &str) -> Result<Url> {
-    let mut u = endpoint.join("api/models").map_err(|_| Error::Http {
-        status: StatusCode::BAD_REQUEST,
-        message: "invalid endpoint URL".into(),
-    })?;
+fn repo_url(endpoint: &Url, kind: RepoType, repo: &Repo, api: bool) -> Url {
+    let mut url = endpoint.clone();
+    url.set_path("");
+    let namespace = match kind {
+        RepoType::Model => "models",
+        RepoType::Dataset => "datasets",
+        RepoType::Space => "spaces",
+    };
     {
-        let mut p = u.path_segments_mut().map_err(|_| Error::Http {
-            status: StatusCode::BAD_REQUEST,
-            message: "endpoint cannot be a base URL".into(),
-        })?;
-        p.push(&repo.owner);
-        p.push(&repo.name);
-        p.push("tree");
-        p.push(revision);
+        // Http::connect accepts only HTTP(S) origins.
+        let mut path = url.path_segments_mut().expect("HTTP endpoint");
+        if api {
+            path.push("api");
+        }
+        if api || kind != RepoType::Model {
+            path.push(namespace);
+        }
+        path.push(&repo.owner).push(&repo.name);
     }
+    url
+}
+
+fn api_url(endpoint: &Url, kind: RepoType, repo: &Repo, revision: &str) -> Url {
+    let mut u = repo_url(endpoint, kind, repo, true);
+    u.path_segments_mut().unwrap().push("tree").push(revision);
     u.query_pairs_mut()
         .append_pair("recursive", "true")
         .append_pair("expand", "false")
         .append_pair("limit", "1000");
-    Ok(u)
+    u
 }
 
-pub(super) fn status_error(status: StatusCode, subject: &str) -> Error {
+pub(super) fn status_error(
+    endpoint: &Url,
+    kind: RepoType,
+    repo: &Repo,
+    status: StatusCode,
+    subject: &str,
+) -> Error {
     match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Error::Unauthorized(subject.into()),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            let page = repo_url(endpoint, kind, repo, false);
+            let hint = if status == StatusCode::UNAUTHORIZED {
+                "Check for a missing or expired token. --token, HF_TOKEN and huggingface_token in wdl.toml override the hf auth login cache."
+            } else {
+                "Check that your token has read access and belongs to the approved account."
+            };
+            Error::Unauthorized(format!(
+                "Hub returned {status} for `{subject}`. {hint} If gated, sign in at {page} to accept the terms or request access. Retry after approval."
+            ))
+        }
         StatusCode::NOT_FOUND => Error::NotFound(subject.into()),
         StatusCode::TOO_MANY_REQUESTS => Error::RateLimited,
         _ => Error::Http {
@@ -61,9 +87,9 @@ pub(super) async fn discover(cli: &Cli, config: &Config) -> Result<Discovery> {
     let http = Http::connect(
         endpoint.unwrap_or("https://huggingface.co"),
         token,
-        Provider::HuggingFace,
+        Provider::HuggingFace(cli.repo_type, repo.clone()),
     )?;
-    let mut next = api_url(&http.endpoint, &repo, revision)?;
+    let mut next = api_url(&http.endpoint, cli.repo_type, &repo, revision);
     let mut visited = HashSet::new();
     let mut files = Vec::new();
     loop {
@@ -87,11 +113,11 @@ pub(super) async fn discover(cli: &Cli, config: &Config) -> Result<Discovery> {
             }
             files.push(RemoteFile {
                 download: Download {
-                    url: file_url(&http.endpoint, &repo, revision, &entry.path)?,
+                    url: file_url(&http.endpoint, cli.repo_type, &repo, revision, &entry.path),
                     sha256: None,
                     probe_size: entry.size.is_none(),
                 },
-                selected_by_default: is_artifact(&entry.path),
+                selected_by_default: cli.repo_type != RepoType::Model || is_artifact(&entry.path),
                 path: entry.path,
                 size: entry.size.unwrap_or_default(),
             });
@@ -104,22 +130,16 @@ pub(super) async fn discover(cli: &Cli, config: &Config) -> Result<Discovery> {
     Ok(Discovery { http, repo, files })
 }
 
-fn file_url(endpoint: &Url, repo: &Repo, revision: &str, path: &str) -> Result<Url> {
-    let mut u = endpoint.clone();
-    u.set_path("");
-    let mut s = u.path_segments_mut().map_err(|_| Error::Http {
-        status: StatusCode::BAD_REQUEST,
-        message: "endpoint cannot be a base URL".into(),
-    })?;
-    s.push(&repo.owner);
-    s.push(&repo.name);
+fn file_url(endpoint: &Url, kind: RepoType, repo: &Repo, revision: &str, path: &str) -> Url {
+    let mut u = repo_url(endpoint, kind, repo, false);
+    let mut s = u.path_segments_mut().unwrap();
     s.push("resolve");
     s.push(revision);
     for part in path.split('/') {
         s.push(part);
     }
     drop(s);
-    Ok(u)
+    u
 }
 
 fn next_link(link: &str) -> Option<String> {
@@ -143,11 +163,49 @@ mod tests {
             name: "b".into(),
         };
         assert_eq!(
-            file_url(&endpoint, &repo, "refs/pr/1", "dir/a #1.gguf")
-                .unwrap()
-                .as_str(),
+            file_url(
+                &endpoint,
+                RepoType::Model,
+                &repo,
+                "refs/pr/1",
+                "dir/a #1.gguf"
+            )
+            .as_str(),
             "https://example.org/a/b/resolve/refs%2Fpr%2F1/dir/a%20%231.gguf"
         );
+    }
+
+    #[test]
+    fn namespaces_tree_downloads_and_access_pages() {
+        let endpoint = Url::parse("https://example.org").unwrap();
+        let repo = crate::cli::RepoArg("org/project".into())
+            .validate()
+            .unwrap();
+        for (kind, namespace, prefix) in [
+            (RepoType::Model, "models", ""),
+            (RepoType::Dataset, "datasets", "datasets/"),
+            (RepoType::Space, "spaces", "spaces/"),
+        ] {
+            assert_eq!(
+                api_url(&endpoint, kind, &repo, "refs/pr/2").path(),
+                format!("/api/{namespace}/org/project/tree/refs%2Fpr%2F2")
+            );
+            let page = format!("https://example.org/{prefix}org/project");
+            assert_eq!(
+                file_url(&endpoint, kind, &repo, "main", "dir/a b").as_str(),
+                format!("{page}/resolve/main/dir/a%20b")
+            );
+            let error = status_error(
+                &endpoint,
+                kind,
+                &repo,
+                StatusCode::UNAUTHORIZED,
+                "org/project",
+            )
+            .to_string();
+            assert!(error.contains("401") && error.contains("wdl.toml"));
+            assert!(error.contains(&page));
+        }
     }
 
     #[test]
