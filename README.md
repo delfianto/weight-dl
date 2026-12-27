@@ -1,8 +1,22 @@
 # weight-dl
 
-`wdl` is a focused Rust downloader for Hugging Face and Civitai model artifacts. It writes
-files directly to a directory; it does not create a Hugging Face cache, blobs,
-symlinks, manifests, or persistent metadata.
+`wdl` downloads model files from Hugging Face and Civitai directly into the
+directory where you want to use them.
+
+## Design goals
+
+- **High throughput.** In the maintainer's setup, `wdl` saturated a 250 Mbps
+  uplink with the default settings. If you have bandwidth to spare, try
+  increasing `-p` for more parallel requests per large file or `-j` to
+  download more files at once.
+- **Ease of use for people and LLM agents.** In a terminal, give `wdl` a
+  repository name or model URL, choose files interactively, and follow the
+  progress bars. Agents can preview the plan with `--dry-run --json` and
+  [stream progress](#streaming-progress-for-agents) with `--events jsonl`
+  without prompting or polling.
+- **Single-binary simplicity.** One Rust executable handles both providers.
+  Configuration is optional. By default, `wdl` writes ordinary files into a
+  single directory without creating a separate cache, symlinks, or manifests.
 
 ## Install
 
