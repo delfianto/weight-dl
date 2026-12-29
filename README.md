@@ -116,6 +116,15 @@ files. JSON works with ordinary diffs, `jq`, and local LLM tools. The snapshot
 has a schema version and uses remote paths as sorted keys. Give each snapshot
 a new path so you can keep a history of revisions.
 
+Local inspection extracts chat templates instead of embedding them as escaped
+JSON strings. A GGUF `tokenizer.chat_template` (or a `chat_template` string in
+inspected JSON metadata) is removed from the JSON and written to a sibling
+`.jinja` file named after the manifest: `before.json` produces
+`before.jinja`. The companion is written atomically with the JSON. If no
+template is present, no `.jinja` file is created. Selected files in one
+snapshot must agree on the template; multiple distinct templates fail the
+snapshot.
+
 ```sh
 wdl org/model -y --repo-dir -o models --manifest before.json
 wdl org/model -y --repo-dir -o models --dry-run --quiet --manifest current.json
@@ -126,6 +135,7 @@ diff -u <(jq -S '{source, files: (.files | map_values(del(.local)))}' before.jso
 
 # Inspect one local file by its repository path.
 jq '.files["model.safetensors"].local.inspection.details' before.json
+sed -n '1,80p' before.jinja
 ```
 
 Hugging Face snapshots record the requested revision and resolve it to a

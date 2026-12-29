@@ -25,6 +25,8 @@ pub enum Error {
     InvalidPagination,
     #[error("conflicting output or partial file path `{0}`")]
     OutputConflict(String),
+    #[error("manifest contains {0} distinct chat templates; select one model file per manifest")]
+    DistinctChatTemplates(usize),
     #[error("unsafe remote path `{0}`")]
     UnsafePath(String),
     #[error("flat output collision: `{first}` and `{second}` both map to `{name}`; use --repo-dir")]

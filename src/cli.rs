@@ -55,7 +55,8 @@ pub struct Cli {
     /// Read settings from this TOML file instead of the default config path
     #[arg(long)]
     pub config: Option<PathBuf>,
-    /// Write a JSON snapshot to a new file (with --dry-run, record remote metadata only)
+    /// Write a JSON snapshot to a new file (with --dry-run, record remote metadata only);
+    /// local chat templates are written to a sibling .jinja file
     #[arg(long, value_name = "PATH")]
     pub manifest: Option<PathBuf>,
     #[arg(long)]
