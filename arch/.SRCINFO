@@ -1,6 +1,6 @@
 pkgbase = weight-dl
 	pkgdesc = Flat-file downloader for Hugging Face repositories and Civitai models
-	pkgver = 0.9.0
+	pkgver = 0.10.0
 	pkgrel = 1
 	url = https://github.com/delfianto/weight-dl
 	arch = x86_64
@@ -12,7 +12,7 @@ pkgbase = weight-dl
 	depends = ca-certificates
 	options = !strip
 	options = !debug
-	source = https://github.com/delfianto/weight-dl/releases/download/v0.9/weight-dl-0.9.0.tar.gz
-	sha256sums = 81ab12a6f9ff3bc067bd36e9a5a7dffc5081393438fa60c02017c208dedf18e5
+	source = https://github.com/delfianto/weight-dl/releases/download/v0.10/weight-dl-0.10.0.tar.gz
+	sha256sums = 768b015379d5b76ee66a2702cd7d00b22f54f92a796e2c5d8a3116d37e8ffe3e
 
 pkgname = weight-dl
