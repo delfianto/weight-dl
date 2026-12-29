@@ -3,6 +3,8 @@ mod parallel;
 mod request;
 #[cfg(test)]
 mod tests;
+mod verify;
+mod writer;
 
 use crate::events::{self, Events};
 use crate::{
@@ -13,20 +15,18 @@ use crate::{
 use futures_util::{StreamExt, stream};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use request::Retries;
-use serde_json::json;
-use std::time::Instant;
-
 use reqwest::Response;
-use sha1::Sha1;
-use sha2::{Digest, Sha256};
-use std::{io::SeekFrom, path::Path};
-use tokio::{
-    fs::{self, File, OpenOptions},
-    io::{AsyncSeekExt, AsyncWriteExt, BufWriter},
-    sync::Semaphore,
+use serde_json::json;
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::Instant,
 };
+use tokio::fs;
+use verify::hash_matches;
+use writer::{Buffers, Output, Writer};
 
-const WRITE_BUFFER_SIZE: usize = 8 * 1024 * 1024;
+const WRITE_BUFFER_SIZE: usize = 1024 * 1024;
 const MIN_PARALLEL_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
 const MAX_PARALLEL_CHUNK_SIZE: u64 = 16 * 1024 * 1024;
 const PROGRESS_BATCH_BYTES: u64 = 128 * 1024;
@@ -44,9 +44,20 @@ enum Outcome {
     Skipped,
 }
 
+#[derive(Clone)]
 struct Progress {
-    bar: ProgressBar,
+    bar: Option<ProgressBar>,
     events: Events,
+}
+
+impl Progress {
+    fn inc(&self, bytes: u64) {
+        if let Some(bar) = &self.bar
+            && bytes != 0
+        {
+            bar.inc(bytes);
+        }
+    }
 }
 
 pub async fn download_all(
@@ -60,11 +71,11 @@ pub async fn download_all(
 ) -> Result<()> {
     let bars = MultiProgress::new();
     let parts = parts.min(MAX_GLOBAL_RANGE_STREAMS);
-    let permits = Semaphore::new(MAX_GLOBAL_RANGE_STREAMS);
+    let pool = parallel::RangePool::new();
     let mut results = stream::iter(plan.into_iter().enumerate())
         .map(|(id, file)| {
             let events = Events { id, ..events };
-            let task = download_one(&http, file, &bars, parts, &permits, quiet, events);
+            let task = download_one(&http, file, &bars, parts, &pool, quiet, events);
             async move { (events, task.await) }
         })
         .buffer_unordered(jobs);
@@ -82,7 +93,9 @@ pub async fn download_all(
                         "file_skipped"
                     }
                 };
-                events.file(event, json!({"bytes":bytes}));
+                if events.interval.is_some() {
+                    events.file(event, json!({"bytes":bytes}));
+                }
             }
             Err(e) => {
                 summary.failed += 1;
@@ -101,15 +114,16 @@ async fn download_one(
     mut file: PlannedFile,
     bars: &MultiProgress,
     parts: usize,
-    permits: &Semaphore,
+    pool: &parallel::RangePool,
     quiet: bool,
     events: Events,
 ) -> Result<(Outcome, u64)> {
+    let mut first = None;
     if file.download.probe_size {
-        file.size = request::probe_size(http, &file, events).await?;
+        (file.size, first) = request::probe_size(http, &file, events).await?;
     }
     if local_size(&file.destination).await? == Some(file.size)
-        && hash_matches(&file.destination, &file, events).await?
+        && hash_matches(&file.destination, &file, events, None).await?
     {
         return Ok((Outcome::Skipped, file.size));
     }
@@ -123,31 +137,77 @@ async fn download_one(
         offset = 0;
     }
     if offset == file.size && file.size > 0 {
-        if hash_matches(&part, &file, events).await? {
-            fs::rename(part, file.destination).await?;
-            return Ok((Outcome::Downloaded, file.size));
+        if hash_matches(&part, &file, events, None).await? {
+            return complete(part, file).await;
         }
         fs::remove_file(&part).await?;
         offset = 0;
     }
 
+    if offset != 0 {
+        first = None;
+    }
     let progress = Progress {
-        bar: progress_bar(bars, &file, quiet),
+        bar: (!quiet || events.interval.is_some()).then(|| progress_bar(bars, &file, quiet)),
         events,
     };
-    progress.bar.set_position(offset);
-    events.file(
-        "file_started",
-        json!({"name":file.remote,"total_bytes":file.size,"resumed_bytes":offset}),
-    );
+    if let Some(bar) = &progress.bar {
+        bar.set_position(offset);
+    }
+    if events.interval.is_some() {
+        events.file(
+            "file_started",
+            json!({"name":file.remote,"total_bytes":file.size,"resumed_bytes":offset}),
+        );
+    }
+    let (written, updates) = verify::track(&file);
+    let output = Output {
+        path: &part,
+        offset,
+        written,
+    };
     let transfer = async {
-        if parts > 1 && file.size - offset > MIN_PARALLEL_CHUNK_SIZE {
-            parallel::download(http, &file, offset, &part, parts, permits, &progress).await
+        if first.is_none() && parts > 1 && file.size - offset > MIN_PARALLEL_CHUNK_SIZE {
+            parallel::download(http, &file, output, parts, pool, &progress).await
         } else {
-            download_single(http, &file, offset, &part, &progress, None).await
+            download_single(http, &file, output, &progress, first).await
         }
     };
-    if let Some(interval) = events.interval {
+    let (result, verified) = tokio::join!(
+        with_progress(transfer, &progress, offset, file.size),
+        hash_matches(&part, &file, events, updates)
+    );
+    result?;
+    if !verified? {
+        fs::remove_file(&part).await?;
+        return Err(Error::HashMismatch(file.remote));
+    }
+    complete(part, file).await
+}
+
+// Recheck the name we are about to publish, even if an open file handle
+// already passed verification. Keep the check and rename in one blocking job.
+async fn complete(part: PathBuf, file: PlannedFile) -> Result<(Outcome, u64)> {
+    tokio::task::spawn_blocking(move || {
+        let meta = std::fs::symlink_metadata(&part)?;
+        if !meta.is_file() || meta.len() != file.size {
+            return Err(Error::OutputConflict(part.display().to_string()));
+        }
+        std::fs::rename(part, file.destination)?;
+        Ok((Outcome::Downloaded, file.size))
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+async fn with_progress(
+    transfer: impl Future<Output = Result<()>>,
+    progress: &Progress,
+    offset: u64,
+    size: u64,
+) -> Result<()> {
+    let events = progress.events;
+    if let (Some(interval), Some(bar)) = (events.interval, &progress.bar) {
         let start = Instant::now();
         tokio::pin!(transfer);
         loop {
@@ -157,21 +217,18 @@ async fn download_one(
                     break;
                 }
                 _ = tokio::time::sleep(interval) => {
-                    events.progress(start, offset, progress.bar.position(), file.size);
+                    events.progress(start, offset, bar.position(), size);
                 }
             }
         }
-        events.progress(start, offset, file.size, file.size);
+        events.progress(start, offset, size, size);
     } else {
         transfer.await?;
     }
-    progress.bar.finish_and_clear();
-    if !hash_matches(&part, &file, events).await? {
-        fs::remove_file(&part).await?;
-        return Err(Error::HashMismatch(file.remote));
+    if let Some(bar) = &progress.bar {
+        bar.finish_and_clear();
     }
-    fs::rename(part, file.destination).await?;
-    Ok((Outcome::Downloaded, file.size))
+    Ok(())
 }
 
 // Only missing files are equivalent to an empty prefix. Never resume through
@@ -185,134 +242,91 @@ async fn local_size(path: &Path) -> Result<Option<u64>> {
     }
 }
 
-async fn hash_matches(path: &Path, file: &PlannedFile, events: Events) -> Result<bool> {
-    let (expected, algorithm) = match (&file.download.sha256, &file.download.git_blob_oid) {
-        (Some(sha256), _) => (sha256, "sha256"),
-        (None, Some(oid)) if oid.len() == 40 => (oid, "git_blob_sha1"),
-        (None, Some(oid)) => (oid, "git_blob_sha256"),
-        (None, None) => return Ok(true),
-    };
-    events.file("verifying", json!({"algorithm":algorithm}));
-    let path = path.to_owned();
-    let size = file.size;
-    let digest = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-        let mut input = std::fs::File::open(path)?;
-        if algorithm == "git_blob_sha1" {
-            let mut hash = Sha1::new();
-            hash.update(format!("blob {size}\0"));
-            std::io::copy(&mut input, &mut hash)?;
-            return Ok(format!("{:x}", hash.finalize()));
-        }
-        let mut hash = Sha256::new();
-        if algorithm == "git_blob_sha256" {
-            hash.update(format!("blob {size}\0"));
-        }
-        std::io::copy(&mut input, &mut hash)?;
-        Ok(format!("{:x}", hash.finalize()))
-    })
-    .await
-    .map_err(std::io::Error::other)??;
-    Ok(digest.eq_ignore_ascii_case(expected))
-}
-
-async fn open_part_writer(part: &Path, offset: u64) -> Result<BufWriter<File>> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(offset == 0)
-        .open(part)
-        .await?;
-    if offset > 0 {
-        file.seek(SeekFrom::Start(offset)).await?;
-    }
-    file.set_max_buf_size(MAX_PARALLEL_CHUNK_SIZE as usize);
-    Ok(BufWriter::with_capacity(WRITE_BUFFER_SIZE, file))
-}
-
 async fn download_single(
     http: &Http,
     file: &PlannedFile,
-    initial_offset: u64,
-    part: &Path,
+    output: Output<'_>,
     progress: &Progress,
-    mut first: Option<Response>,
+    first: Option<Response>,
 ) -> Result<()> {
-    let mut offset = initial_offset;
-    let mut writer = None;
+    let mut offset = output.offset;
     let mut retries = Retries::new(progress.events);
+    let mut response = match first {
+        Some(response) => response,
+        None => retries.send_single(http, file, offset).await?,
+    };
+    request::validate(http, &response, file, offset, file.size.saturating_sub(1))?;
+    let mut writer = output.open().await?;
+    let buffers = Buffers::default();
     loop {
-        let response = match first.take() {
-            Some(response) => response,
-            None => {
-                retries
-                    .send(
-                        http,
-                        &file.download.url,
-                        (offset > 0).then(|| format!("bytes={offset}-")),
-                    )
-                    .await?
-            }
-        };
-        request::validate(http, &response, file, offset, file.size.saturating_sub(1))?;
-        if writer.is_none() {
-            writer = Some(open_part_writer(part, offset).await?);
-        }
-        let out = writer.as_mut().unwrap();
-        let result = stream_to_writer(response, out, progress, &mut offset, file).await;
-        out.flush().await?;
+        let result =
+            stream_to_writer(response, &mut writer, &buffers, progress, &mut offset, file).await;
+        writer.flush().await?;
         match result {
-            Err(e) if offset < file.size && retries.retry_body(&e).await => continue,
+            Err(e) if offset < file.size && retries.retry_body(&e).await => {
+                response = retries.send_single(http, file, offset).await?;
+                request::validate(http, &response, file, offset, file.size - 1)?;
+            }
             other => return other,
         }
     }
 }
 
 async fn stream_to_writer(
-    response: Response,
-    writer: &mut BufWriter<File>,
+    mut response: Response,
+    writer: &mut Writer,
+    buffers: &Buffers,
     progress: &Progress,
     offset: &mut u64,
     file: &PlannedFile,
 ) -> Result<()> {
-    let mut body = response.bytes_stream();
-    let mut pending_progress = 0u64;
-    while let Some(chunk) = body.next().await {
-        let chunk = match chunk {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                if pending_progress > 0 {
-                    progress.bar.inc(pending_progress);
-                }
-                return Err(err.into());
+    let buffer =
+        |remaining: u64| buffers.take(remaining.min(WRITE_BUFFER_SIZE as u64) as usize, None);
+    let mut block = buffer(file.size - *offset);
+    let mut reported = *offset;
+    let result = loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) if *offset == file.size => break Ok(()),
+            Ok(None) => {
+                break Err(Error::SizeMismatch {
+                    path: file.remote.clone(),
+                    expected: file.size,
+                    actual: *offset,
+                });
             }
+            Err(err) => break Err(err.into()),
         };
         if chunk.len() as u64 > file.size - *offset {
-            return Err(Error::SizeMismatch {
+            break Err(Error::SizeMismatch {
                 path: file.remote.clone(),
                 expected: file.size,
                 actual: offset.saturating_add(chunk.len() as u64),
             });
         }
-        writer.write_all(&chunk).await?;
-        let len = chunk.len() as u64;
-        *offset += len;
-        pending_progress += len;
-        if pending_progress >= PROGRESS_BATCH_BYTES {
-            progress.bar.inc(pending_progress);
-            pending_progress = 0;
+        let mut rest = &chunk[..];
+        while !rest.is_empty() {
+            let n = rest.len().min(WRITE_BUFFER_SIZE - block.bytes.len());
+            block.bytes.extend_from_slice(&rest[..n]);
+            rest = &rest[n..];
+            *offset += n as u64;
+            if block.bytes.len() == WRITE_BUFFER_SIZE && *offset < file.size {
+                writer.submit(block).await?;
+                block = buffer(file.size - *offset);
+            }
         }
+        if *offset - reported >= PROGRESS_BATCH_BYTES {
+            progress.inc(*offset - reported);
+            reported = *offset;
+        }
+    };
+    progress.inc(*offset - reported);
+    // Hold back the final block until clean EOF. Otherwise an oversized
+    // chunked body could leave a full-size .part that looks complete on retry.
+    if result.is_ok() || (!block.bytes.is_empty() && *offset < file.size) {
+        writer.submit(block).await?;
     }
-    if pending_progress > 0 {
-        progress.bar.inc(pending_progress);
-    }
-    if *offset != file.size {
-        return Err(Error::SizeMismatch {
-            path: file.remote.clone(),
-            expected: file.size,
-            actual: *offset,
-        });
-    }
-    Ok(())
+    result
 }
 
 fn progress_bar(bars: &MultiProgress, file: &PlannedFile, quiet: bool) -> ProgressBar {

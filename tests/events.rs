@@ -309,6 +309,22 @@ fn manifests_pin_the_commit_and_distinguish_remote_and_local_snapshots() {
         "{}",
         String::from_utf8_lossy(&local.stdout)
     );
+    let events: Vec<Value> = String::from_utf8(local.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for id in 0..2 {
+        let kinds: Vec<_> = events
+            .iter()
+            .filter(|e| e["id"] == id)
+            .map(|e| e["event"].as_str().unwrap())
+            .collect();
+        assert!(
+            kinds.ends_with(&["progress", "verifying", "file_completed"]),
+            "{kinds:?}"
+        );
+    }
     let local = load("local.json");
     let model = &local["files"]["sub/model.safetensors"]["local"];
     assert_eq!(model["path"], "model.safetensors");

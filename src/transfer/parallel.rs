@@ -1,28 +1,52 @@
 //! Concurrent range reads with ordered writes so every saved prefix can resume.
 use super::{
-    Error, Http, MAX_PARALLEL_CHUNK_SIZE, MIN_PARALLEL_CHUNK_SIZE, PROGRESS_BATCH_BYTES, Path,
-    PlannedFile, Progress, Response, Result, Retries, Semaphore, download_single, open_part_writer,
+    Error, Http, MAX_GLOBAL_RANGE_STREAMS, MAX_PARALLEL_CHUNK_SIZE, MIN_PARALLEL_CHUNK_SIZE,
+    PROGRESS_BATCH_BYTES, PlannedFile, Progress, Response, Result, Retries, download_single,
     request,
+    writer::{Block, Buffers, Output},
 };
 use futures_util::{StreamExt, stream};
 use reqwest::{StatusCode, Url};
-use tokio::io::AsyncWriteExt;
+use std::{io, sync::Arc};
+use tokio::sync::Semaphore;
+use tokio_util::task::AbortOnDropHandle;
+
+pub(super) struct RangePool {
+    slots: Arc<Semaphore>,
+    buffers: Buffers,
+}
+
+impl RangePool {
+    pub fn new() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(MAX_GLOBAL_RANGE_STREAMS)),
+            buffers: Buffers::default(),
+        }
+    }
+}
+
+struct Transfer {
+    http: Http,
+    file: PlannedFile,
+    resolved: Url,
+    progress: Progress,
+}
 
 pub(super) async fn download(
     http: &Http,
     file: &PlannedFile,
-    offset: u64,
-    part: &Path,
+    output: Output<'_>,
     parts: usize,
-    permits: &Semaphore,
+    pool: &RangePool,
     progress: &Progress,
 ) -> Result<()> {
+    let offset = output.offset;
     let mut ranges = split_chunk_ranges(offset, file.size, parts).peekable();
     let &(start, end) = ranges.peek().expect("nonempty remaining file");
     if end == file.size - 1 {
-        return download_single(http, file, offset, part, progress, None).await;
+        return download_single(http, file, output, progress, None).await;
     }
-    let permit = permits.acquire().await.expect("range semaphore open");
+    let permit = pool.slots.clone().acquire_owned().await.unwrap();
     let mut retries = Retries::new(progress.events);
     let response = retries
         .send(
@@ -33,150 +57,137 @@ pub(super) async fn download(
         .await?;
     if response.status() == StatusCode::OK && offset == 0 {
         drop(permit);
-        return download_single(http, file, offset, part, progress, Some(response)).await;
+        return download_single(http, file, output, progress, Some(response)).await;
     }
     request::validate(http, &response, file, start, end)?;
-    let resolved = response.url().clone();
+    let transfer = Arc::new(Transfer {
+        http: http.clone(),
+        file: file.clone(),
+        resolved: response.url().clone(),
+        progress: progress.clone(),
+    });
     let mut first = Some((response, permit, retries));
-    let mut writer = open_part_writer(part, offset).await?;
-    // Borrowed futures are dropped together on failure. buffered preserves range order.
-    let mut chunks = stream::iter(ranges)
-        .map(|(start, end)| {
+    let mut writer = output.open().await?;
+    let active = Arc::new(Semaphore::new(parts));
+
+    // Reserve buffer slots in file order *before* spawning. Later ranges
+    // must never consume the last slot while the writer waits for an earlier
+    // range. Release the request permit as soon as a body finishes, allowing
+    // two ranges of read-ahead behind a slow range.
+    let chunks = stream::iter(ranges)
+        .then(|(start, end)| {
             let initial = first.take();
-            let resolved = &resolved;
+            let active = active.clone();
             async move {
-                let (response, _permit, retries) = match initial {
-                    Some((r, p, retries)) => (Some(r), p, retries),
+                let request_slot = active.acquire_owned().await.unwrap();
+                let (initial, slot, retries) = match initial {
+                    Some((r, slot, retries)) => (Some(r), slot, retries),
                     None => (
                         None,
-                        permits.acquire().await.expect("range semaphore open"),
+                        pool.slots.clone().acquire_owned().await.unwrap(),
                         Retries::new(progress.events),
                     ),
                 };
-                fetch_chunk(
-                    http,
-                    file,
-                    resolved,
-                    (start, end),
-                    response,
-                    retries,
-                    progress,
-                )
-                .await
+                let block = pool.buffers.take((end - start + 1) as usize, Some(slot));
+                (start, end, initial, retries, block, request_slot)
             }
         })
-        .buffered(parts);
-    while let Some(result) = chunks.next().await {
-        match result {
-            Ok(bytes) => writer.write_all(&bytes).await?,
-            Err(e) => {
-                writer.flush().await?;
-                return Err(e);
-            }
+        .map(|(start, end, initial, retries, block, request_slot)| {
+            let transfer = transfer.clone();
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                let _request = request_slot;
+                transfer.fetch(start, end, initial, retries, block).await
+            }))
+        })
+        .buffered(parts + 2);
+    let result = async {
+        tokio::pin!(chunks);
+        while let Some(result) = chunks.next().await {
+            writer.submit(result.map_err(io::Error::other)??).await?;
         }
+        Ok(())
     }
+    .await;
     writer.flush().await?;
-    Ok(())
+    result
 }
 
-async fn fetch_chunk(
-    http: &Http,
-    file: &PlannedFile,
-    resolved: &Url,
-    (start, end): (u64, u64),
-    mut initial: Option<Response>,
-    mut retries: Retries,
-    progress: &Progress,
-) -> Result<Vec<u8>> {
-    let original = &file.download.url;
-    let mut target = resolved;
-    loop {
-        let response = if let Some(response) = initial.take() {
-            response
-        } else {
-            let r = retries
-                .send(http, target, Some(format!("bytes={start}-{end}")))
-                .await?;
-            if target != original
-                && matches!(r.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-            {
-                // Refresh an expired CDN signature at the provider.
-                target = original;
-                continue;
-            }
-            request::validate(http, &r, file, start, end)?;
-            r
-        };
-        match read_chunk_bytes(response, &file.remote, end - start + 1, progress).await {
-            Ok(bytes) => return Ok(bytes),
-            Err((e, reported)) => {
-                progress.bar.dec(reported);
-                if !retries.retry_body(&e).await {
-                    return Err(e);
+impl Transfer {
+    async fn fetch(
+        &self,
+        start: u64,
+        end: u64,
+        mut initial: Option<Response>,
+        mut retries: Retries,
+        mut block: Block,
+    ) -> Result<Block> {
+        let original = &self.file.download.url;
+        let mut target = &self.resolved;
+        let expected = end - start + 1;
+        loop {
+            let next = start + block.bytes.len() as u64;
+            let response = if let Some(response) = initial.take() {
+                response
+            } else {
+                let r = retries
+                    .send(&self.http, target, Some(format!("bytes={next}-{end}")))
+                    .await?;
+                if target != original
+                    && matches!(r.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                {
+                    // Refresh an expired CDN signature at the provider.
+                    target = original;
+                    continue;
                 }
+                request::validate(&self.http, &r, &self.file, next, end)?;
+                r
+            };
+            match self.read(response, &mut block.bytes, expected).await {
+                Ok(()) => return Ok(block),
+                // Retain the validated prefix. Only its missing suffix needs
+                // another request, with a fresh Content-Range check above.
+                Err(e) if (block.bytes.len() as u64) < expected && retries.retry_body(&e).await => {
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
         }
     }
-}
 
-async fn read_chunk_bytes(
-    response: Response,
-    remote: &str,
-    expected: u64,
-    progress: &Progress,
-) -> std::result::Result<Vec<u8>, (Error, u64)> {
-    let mut buf = Vec::with_capacity(expected as usize);
-    let mut body = response.bytes_stream();
-    let mut pending_progress = 0u64;
-    let mut reported_progress = 0u64;
-
-    while let Some(chunk) = body.next().await {
-        let chunk = match chunk {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                if pending_progress > 0 {
-                    progress.bar.inc(pending_progress);
-                    reported_progress += pending_progress;
+    async fn read(&self, mut response: Response, buf: &mut Vec<u8>, expected: u64) -> Result<()> {
+        let mut reported = buf.len();
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                end => {
+                    self.progress.inc((buf.len() - reported) as u64);
+                    end?;
+                    break;
                 }
-                return Err((err.into(), reported_progress));
-            }
-        };
-        if buf.len() as u64 + chunk.len() as u64 > expected {
-            return Err((
-                Error::SizeMismatch {
-                    path: remote.into(),
+            };
+            let actual = buf.len() as u64 + chunk.len() as u64;
+            if actual > expected {
+                return Err(Error::SizeMismatch {
+                    path: self.file.remote.clone(),
                     expected,
-                    actual: buf.len() as u64 + chunk.len() as u64,
-                },
-                reported_progress,
-            ));
+                    actual,
+                });
+            }
+            buf.extend_from_slice(&chunk);
+            if buf.len() - reported >= PROGRESS_BATCH_BYTES as usize {
+                self.progress.inc((buf.len() - reported) as u64);
+                reported = buf.len();
+            }
         }
-        buf.extend_from_slice(&chunk);
-        pending_progress += chunk.len() as u64;
-        if pending_progress >= PROGRESS_BATCH_BYTES {
-            progress.bar.inc(pending_progress);
-            reported_progress += pending_progress;
-            pending_progress = 0;
-        }
-    }
-
-    if pending_progress > 0 {
-        progress.bar.inc(pending_progress);
-        reported_progress += pending_progress;
-    }
-
-    let actual = buf.len() as u64;
-    if actual != expected {
-        return Err((
-            Error::SizeMismatch {
-                path: remote.into(),
+        if buf.len() as u64 != expected {
+            return Err(Error::SizeMismatch {
+                path: self.file.remote.clone(),
                 expected,
-                actual,
-            },
-            reported_progress,
-        ));
+                actual: buf.len() as u64,
+            });
+        }
+        Ok(())
     }
-    Ok(buf)
 }
 
 pub(super) fn split_chunk_ranges(

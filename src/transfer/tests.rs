@@ -4,6 +4,7 @@ use super::parallel::split_chunk_ranges;
 use super::*;
 use crate::{cli::Cli, plan::Download, providers::Provider};
 use clap::Parser;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::{path::PathBuf, sync::Arc};
 use tokio::{
@@ -501,4 +502,268 @@ async fn wrong_range_total_preserves_partial_file() {
     assert!(matches!(result, Err(Error::InvalidRange(_))));
     assert!(!destination.exists());
     assert_eq!(std::fs::read(part).unwrap(), b"ab");
+}
+
+async fn fixture(dir: &TempDir, size: u64) -> (TcpListener, Http, PlannedFile) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let http = Http::connect(&endpoint, None, Provider::test_hub()).unwrap();
+    let file = PlannedFile {
+        remote: "model.bin".into(),
+        size,
+        destination: dir.0.join("model.bin"),
+        download: Download {
+            url: endpoint.parse().unwrap(),
+            sha256: None,
+            git_blob_oid: None,
+            probe_size: false,
+        },
+    };
+    (listener, http, file)
+}
+
+async fn transfer(http: Http, file: PlannedFile, parts: usize) -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        download_all(
+            http,
+            vec![file],
+            1,
+            parts,
+            true,
+            Events::default(),
+            &mut Summary::default(),
+        ),
+    )
+    .await
+    .expect("stalled transfer")
+}
+
+// Leave each response body to the test so the server controls completion order.
+async fn begin_range(listener: &TcpListener, start: usize, end: usize, total: usize) -> TcpStream {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let headers = read_http_headers(&mut socket).await.unwrap();
+    assert_eq!(parse_range_header(&headers, total), Some((start, end)));
+    let head = format!(
+        "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\n\r\n",
+        end - start + 1
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket
+}
+
+#[tokio::test]
+async fn slow_first_range_does_not_block_refill_or_leave_holes() {
+    let dir = TempDir::new("refill");
+    let range = MAX_PARALLEL_CHUNK_SIZE as usize;
+    let total = 2 * range + 1024 * 1024;
+    let (listener, http, file) = fixture(&dir, total as u64).await;
+    let part = part_path(&file.destination);
+    let dest = file.destination.clone();
+    let server = tokio::spawn(async move {
+        let mut first = begin_range(&listener, 0, range - 1, total).await;
+        let mut second = begin_range(&listener, range, 2 * range - 1, total).await;
+        let block = vec![2; range];
+        second.write_all(&block).await.unwrap();
+        // Only two requests are allowed. The third must start after the
+        // second finishes, without waiting for the first body.
+        let mut third = begin_range(&listener, 2 * range, total - 1, total).await;
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), 0);
+        third.write_all(&vec![3; total - 2 * range]).await.unwrap();
+        first.write_all(&vec![1; range]).await.unwrap();
+    });
+    transfer(http, file, 2).await.unwrap();
+    server.await.unwrap();
+    let bytes = std::fs::read(&dest).unwrap();
+    assert_eq!(bytes.len(), total);
+    for (i, block) in bytes.chunks(range).enumerate() {
+        assert!(block.iter().all(|&b| b == (i + 1) as u8));
+    }
+}
+
+#[tokio::test]
+async fn interrupted_range_retries_only_the_validated_suffix() {
+    let dir = TempDir::new("suffix");
+    let range = MIN_PARALLEL_CHUNK_SIZE as usize;
+    let total = range * 2;
+    let (listener, http, mut file) = fixture(&dir, total as u64).await;
+    let dest = file.destination.clone();
+    let data = pattern_bytes(total);
+    file.download.sha256 = Some(format!("{:x}", Sha256::digest(&*data)));
+    let payload = data.clone();
+    let server = tokio::spawn(async move {
+        let cut = 131_073;
+        let mut first = begin_range(&listener, 0, range - 1, total).await;
+        first.write_all(&payload[..cut]).await.unwrap();
+        drop(first);
+        let mut second = begin_range(&listener, range, total - 1, total).await;
+        second.write_all(&payload[range..]).await.unwrap();
+        let mut retry = begin_range(&listener, cut, range - 1, total).await;
+        retry.write_all(&payload[cut..range]).await.unwrap();
+    });
+    transfer(http, file, 2).await.unwrap();
+    server.await.unwrap();
+    assert_eq!(std::fs::read(dest).unwrap(), *data);
+}
+
+#[tokio::test]
+async fn wrong_retry_range_keeps_only_the_written_prefix() {
+    let dir = TempDir::new("bad-suffix");
+    let range = MIN_PARALLEL_CHUNK_SIZE as usize;
+    let total = range * 2;
+    let (listener, http, mut file) = fixture(&dir, total as u64).await;
+    let dest = file.destination.clone();
+    std::fs::write(&dest, b"previous").unwrap();
+    file.download.sha256 = Some("0".repeat(64));
+    let server = tokio::spawn(async move {
+        let mut first = begin_range(&listener, 0, range - 1, total).await;
+        first.write_all(&vec![1; range]).await.unwrap();
+        let mut second = begin_range(&listener, range, total - 1, total).await;
+        second.write_all(b"unfinished").await.unwrap();
+        drop(second);
+        let (mut retry, _) = listener.accept().await.unwrap();
+        let headers = read_http_headers(&mut retry).await.unwrap();
+        assert_eq!(
+            parse_range_header(&headers, total),
+            Some((range + 10, total - 1))
+        );
+        let wrong = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}-{}/{total}\r\nContent-Length: {range}\r\n\r\n",
+            total - 1
+        );
+        retry.write_all(wrong.as_bytes()).await.unwrap();
+    });
+    let result = transfer(http, file, 2).await;
+    server.await.unwrap();
+    assert!(matches!(result, Err(Error::InvalidRange(_))));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"previous");
+    assert_eq!(std::fs::read(part_path(&dest)).unwrap(), vec![1; range]);
+}
+
+#[tokio::test]
+async fn single_stream_resumes_after_partial_block_and_verifies_git_blob() {
+    let dir = TempDir::new("single-retry");
+    let total = WRITE_BUFFER_SIZE * 3 + 17;
+    let (listener, http, mut file) = fixture(&dir, total as u64).await;
+    let dest = file.destination.clone();
+    let data = pattern_bytes(total);
+    let mut digest = Sha256::new();
+    digest.update(format!("blob {total}\0"));
+    digest.update(&*data);
+    file.download.git_blob_oid = Some(format!("{:x}", digest.finalize()));
+    std::fs::write(part_path(&dest), &data[..19]).unwrap();
+    let payload = data.clone();
+    let server = tokio::spawn(async move {
+        let cut = WRITE_BUFFER_SIZE + 113;
+        let mut first = begin_range(&listener, 19, total - 1, total).await;
+        first.write_all(&payload[19..cut]).await.unwrap();
+        drop(first);
+        let mut retry = begin_range(&listener, cut, total - 1, total).await;
+        retry.write_all(&payload[cut..]).await.unwrap();
+    });
+    transfer(http, file, 1).await.unwrap();
+    server.await.unwrap();
+    assert_eq!(std::fs::read(dest).unwrap(), *data);
+}
+
+#[tokio::test]
+async fn oversized_chunked_body_never_leaves_a_promotable_part() {
+    let dir = TempDir::new("oversized");
+    let (listener, http, file) = fixture(&dir, 3).await;
+    let dest = file.destination.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_http_headers(&mut socket).await.unwrap();
+        socket.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n1\r\nd\r\n0\r\n\r\n").await.unwrap();
+    });
+    let result = transfer(http, file, 1).await;
+    server.await.unwrap();
+    assert!(matches!(
+        result,
+        Err(Error::SizeMismatch {
+            expected: 3,
+            actual: 4,
+            ..
+        })
+    ));
+    assert!(!dest.exists());
+    assert!(std::fs::metadata(part_path(&dest)).unwrap().len() < 3);
+}
+
+#[tokio::test]
+async fn fresh_transfer_reuses_whole_body_from_size_probe() {
+    let dir = TempDir::new("whole-probe");
+    let (listener, http, mut file) = fixture(&dir, 0).await;
+    file.download.probe_size = true;
+    let dest = file.destination.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let headers = read_http_headers(&mut socket).await.unwrap();
+        assert_eq!(parse_range_header(&headers, 3), Some((0, 0)));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+            .await
+            .unwrap();
+    });
+    transfer(http, file, 8).await.unwrap();
+    server.await.unwrap();
+    assert_eq!(std::fs::read(dest).unwrap(), b"abc");
+}
+
+#[tokio::test]
+async fn empty_file_still_checks_the_digest_and_completes() {
+    let dir = TempDir::new("empty");
+    let (listener, http, mut file) = fixture(&dir, 0).await;
+    file.download.sha256 = Some(format!("{:x}", Sha256::digest([])));
+    let dest = file.destination.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_http_headers(&mut socket).await.unwrap();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    transfer(http, file, 8).await.unwrap();
+    server.await.unwrap();
+    assert_eq!(std::fs::metadata(&dest).unwrap().len(), 0);
+    assert!(!part_path(&dest).exists());
+}
+
+#[tokio::test]
+async fn part_changed_during_request_is_not_overwritten() {
+    let dir = TempDir::new("changed");
+    let (listener, http, file) = fixture(&dir, 3).await;
+    let dest = file.destination.clone();
+    let part = part_path(&dest);
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_http_headers(&mut socket).await.unwrap();
+        std::fs::write(&part, b"keep").unwrap();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+            .await
+            .unwrap();
+    });
+    let result = transfer(http, file, 1).await;
+    server.await.unwrap();
+    assert!(matches!(result, Err(Error::OutputConflict(_))));
+    assert!(!dest.exists());
+    assert_eq!(std::fs::read(part_path(&dest)).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn changed_part_is_not_published_over_an_existing_destination() {
+    let dir = TempDir::new("publish");
+    let (_, _, file) = fixture(&dir, 4).await;
+    let dest = file.destination.clone();
+    let part = part_path(&dest);
+    std::fs::write(&dest, b"previous").unwrap();
+    std::fs::write(&part, b"abc").unwrap();
+    assert!(matches!(
+        complete(part.clone(), file).await,
+        Err(Error::OutputConflict(_))
+    ));
+    assert_eq!(std::fs::read(dest).unwrap(), b"previous");
+    assert_eq!(std::fs::read(part).unwrap(), b"abc");
 }

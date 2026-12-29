@@ -39,13 +39,28 @@ impl Retries {
 
     pub(super) async fn retry_body(&mut self, error: &Error) -> bool {
         let transient = match error {
-            Error::HttpClient(e) => retryable(e),
+            // Response::chunk reports truncated HTTP bodies as decode errors.
+            Error::HttpClient(e) => retryable(e) || e.is_decode(),
             Error::SizeMismatch {
                 expected, actual, ..
             } => actual < expected,
             _ => false,
         };
         transient && self.wait().await
+    }
+
+    pub(super) async fn send_single(
+        &mut self,
+        http: &Http,
+        file: &PlannedFile,
+        offset: u64,
+    ) -> Result<Response> {
+        self.send(
+            http,
+            &file.download.url,
+            (offset > 0).then(|| format!("bytes={offset}-")),
+        )
+        .await
     }
 
     pub(super) async fn send(
@@ -89,12 +104,16 @@ fn content_range(response: &Response) -> Option<&str> {
     response.headers().get(CONTENT_RANGE)?.to_str().ok()
 }
 
-pub(super) async fn probe_size(http: &Http, file: &PlannedFile, events: Events) -> Result<u64> {
+pub(super) async fn probe_size(
+    http: &Http,
+    file: &PlannedFile,
+    events: Events,
+) -> Result<(u64, Option<Response>)> {
     let response = Retries::new(events)
         .send(http, &file.download.url, Some("bytes=0-0".into()))
         .await?;
     http.check_download(&response, &file.remote)?;
-    match response.status() {
+    let size = match response.status() {
         StatusCode::PARTIAL_CONTENT => content_range(&response)
             .and_then(|s| s.strip_prefix("bytes 0-0/"))
             .and_then(|n| n.parse().ok())
@@ -102,7 +121,11 @@ pub(super) async fn probe_size(http: &Http, file: &PlannedFile, events: Events) 
         StatusCode::OK => response.content_length(),
         _ => None,
     }
-    .ok_or_else(|| Error::InvalidRange(file.remote.clone()))
+    .ok_or_else(|| Error::InvalidRange(file.remote.clone()))?;
+    // A server ignoring the probe has already started the whole download.
+    // Keep that response for fresh transfers only.
+    let whole = response.status() == StatusCode::OK || size == 1;
+    Ok((size, whole.then_some(response)))
 }
 
 fn valid_range(value: Option<&str>, start: u64, end: u64, total: u64) -> bool {

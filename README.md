@@ -206,9 +206,21 @@ a directory it needs. Use a trusted output directory. Existing destinations
 and partial files must be regular files.
 
 A resumed response must match the requested start, end and total byte count.
-A server that ignores a range can serve a fresh download in one stream.
-When resuming, wdl leaves the existing prefix intact and reports an error
-instead. Parallel downloads use up to 32 concurrent range reads across jobs.
+If a connection breaks midway through a range, wdl requests just the missing
+suffix and validates its range again. A server that ignores a range can serve
+a fresh download in one stream. When resuming, wdl leaves the existing prefix
+intact and reports an error instead.
+
+Use `-p` to tune requests per file and `-j` to tune concurrent files. Parallel
+downloads share 32 buffer slots across all jobs. Each slot holds one range
+(usually up to 16 MiB). If an earlier request stalls, wdl can read ahead by
+two ranges per file within that budget. For lower memory use, try `-p 1`.
+
+Writes stay in file order so a `.part` always contains a contiguous prefix.
+When a digest is available, wdl reads back completed writes while later
+ranges download. It checks the resumed prefix too. Leave the output files
+untouched during the transfer. The final name appears only after the writes
+and any digest check succeed.
 
 ### Streaming progress for agents
 
@@ -236,7 +248,7 @@ The default is 1s per active file. Lifecycle events are immediate.
 - Match interleaved events by plan `id`. Unknown sizes and totals are `null`
   until probed. A dry run ends after the plan with a zero-count summary.
 - Replace each file's previous byte count with `downloaded_bytes`. It includes
-  the resumed prefix and can decrease when a failed range is discarded.
+  the resumed prefix and data buffered for ordered writes.
   The average rate excludes the prefix. ETA is `null` without a rate.
 - `retry` gives the request's `attempt` and `delay_ms`. A final progress
   snapshot can precede `verifying` (the file digest check) and the atomic rename.
@@ -271,10 +283,10 @@ Run `wdl --help` for the complete command reference.
 Each provider returns a `Discovery` with its HTTP client, repository layout
 and candidate files.
 `http.rs` scopes credentials to the configured origin. `plan.rs` applies
-selection and checks output paths. `transfer.rs` schedules files and owns
-local writes, verification and completion. Its `request` module handles
-retries and response validation, and `parallel` orders concurrent ranges
-before writing.
+selection and checks output paths. `transfer.rs` schedules files and handles
+completion. Its `request` module handles retries and response validation.
+`parallel` orders concurrent ranges, `writer` reuses buffers for sequential
+writes, and `verify` checks the data on disk.
 
 ### Adding a provider
 
