@@ -1,5 +1,5 @@
 //! Hugging Face tree discovery and resolve URLs.
-use super::{Discovery, Provider};
+use super::{Discovery, Provider, Source};
 use crate::{
     cli::{Cli, Repo, RepoType},
     config::{self, Config},
@@ -17,6 +17,44 @@ struct TreeEntry {
     kind: String,
     path: String,
     size: Option<u64>,
+    oid: Option<String>,
+    lfs: Option<TreeLfs>,
+}
+
+#[derive(Deserialize)]
+struct TreeLfs {
+    oid: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RevisionInfo {
+    sha: String,
+}
+
+fn object_id(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+async fn resolve_revision(
+    http: &Http,
+    kind: RepoType,
+    repo: &Repo,
+    revision: &str,
+) -> Result<String> {
+    let mut url = repo_url(&http.endpoint, kind, repo, true);
+    url.path_segments_mut()
+        .unwrap()
+        .extend(["revision", revision]);
+    url.query_pairs_mut().append_pair("expand", "sha");
+    let response = http.get(url).send().await?;
+    if !response.status().is_success() {
+        return Err(http.status_error(response.status(), &repo.full()));
+    }
+    let RevisionInfo { sha } = response.json().await?;
+    if !object_id(&sha, 40) && !object_id(&sha, 64) {
+        return Err(Error::InvalidHubCommit);
+    }
+    Ok(sha.to_ascii_lowercase())
 }
 
 fn repo_url(endpoint: &Url, kind: RepoType, repo: &Repo, api: bool) -> Url {
@@ -81,7 +119,6 @@ pub(super) fn status_error(
 
 pub(super) async fn discover(cli: &Cli, config: &Config) -> Result<Discovery> {
     let repo = cli.repo.validate()?;
-    let revision = &cli.revision;
     let token = config::resolve_token(cli.token.as_deref(), config);
     let endpoint = cli.endpoint.as_deref();
     let http = Http::connect(
@@ -89,6 +126,21 @@ pub(super) async fn discover(cli: &Cli, config: &Config) -> Result<Discovery> {
         token,
         Provider::HuggingFace(cli.repo_type, repo.clone()),
     )?;
+    let source = if cli.manifest.is_some() {
+        Some(Source::HuggingFace {
+            origin: http.endpoint.origin().ascii_serialization(),
+            repository: repo.full(),
+            repo_type: cli.repo_type,
+            requested_revision: cli.revision.clone(),
+            commit: resolve_revision(&http, cli.repo_type, &repo, &cli.revision).await?,
+        })
+    } else {
+        None
+    };
+    let revision = match &source {
+        Some(Source::HuggingFace { commit, .. }) => commit,
+        _ => &cli.revision,
+    };
     let mut next = api_url(&http.endpoint, cli.repo_type, &repo, revision);
     let mut visited = HashSet::new();
     let mut files = Vec::new();
@@ -111,10 +163,23 @@ pub(super) async fn discover(cli: &Cli, config: &Config) -> Result<Discovery> {
             if !crate::plan::safe_path(&entry.path) {
                 return Err(Error::UnsafePath(entry.path));
             }
+            let is_lfs = entry.lfs.is_some();
             files.push(RemoteFile {
                 download: Download {
                     url: file_url(&http.endpoint, cli.repo_type, &repo, revision, &entry.path),
-                    sha256: None,
+                    sha256: entry
+                        .lfs
+                        .and_then(|lfs| lfs.oid)
+                        .filter(|oid| source.is_some() && object_id(oid, 64))
+                        .map(|oid| oid.to_ascii_lowercase()),
+                    git_blob_oid: entry
+                        .oid
+                        .filter(|oid| {
+                            source.is_some()
+                                && !is_lfs
+                                && (object_id(oid, 40) || object_id(oid, 64))
+                        })
+                        .map(|oid| oid.to_ascii_lowercase()),
                     probe_size: entry.size.is_none(),
                 },
                 selected_by_default: cli.repo_type != RepoType::Model || is_artifact(&entry.path),
@@ -127,7 +192,12 @@ pub(super) async fn discover(cli: &Cli, config: &Config) -> Result<Discovery> {
         };
         next = next.join(&link).map_err(|_| Error::InvalidPagination)?;
     }
-    Ok(Discovery { http, repo, files })
+    Ok(Discovery {
+        http,
+        repo,
+        files,
+        source,
+    })
 }
 
 fn file_url(endpoint: &Url, kind: RepoType, repo: &Repo, revision: &str, path: &str) -> Url {

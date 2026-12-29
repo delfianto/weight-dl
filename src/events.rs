@@ -83,7 +83,9 @@ pub fn code(error: &Error) -> &'static str {
         Error::ConfigIo { .. } | Error::ConfigToml { .. } | Error::InvalidConfig(_) => {
             "invalid_config"
         }
-        Error::Civitai(_) | Error::Json(_) | Error::InvalidPagination => "provider_error",
+        Error::Civitai(_) | Error::Json(_) | Error::InvalidPagination | Error::InvalidHubCommit => {
+            "provider_error"
+        }
         _ => "invalid_input",
     }
 }

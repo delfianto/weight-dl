@@ -3,6 +3,7 @@ mod config;
 mod error;
 mod events;
 mod http;
+mod manifest;
 mod plan;
 mod providers;
 mod transfer;
@@ -64,7 +65,12 @@ async fn run(cli: &Cli, events: Events, summary: &mut transfer::Summary) -> Resu
     if events.interval.is_some() {
         events.emit(json!({"event":"discovery_started"}));
     }
-    let Discovery { http, repo, files } = providers::discover(cli, &config, interactive).await?;
+    let Discovery {
+        http,
+        repo,
+        files,
+        source,
+    } = providers::discover(cli, &config, interactive).await?;
     let mut selected = select_files(files, cli)?;
     if interactive && (cli.interactive || (cli.include.is_empty() && selected.len() > 1)) {
         match prompt_selection(&repo, selected)? {
@@ -82,6 +88,14 @@ async fn run(cli: &Cli, events: Events, summary: &mut transfer::Summary) -> Resu
     }
 
     let plan = build_plan(&repo, selected, cli)?;
+    let snapshot = cli
+        .manifest
+        .as_ref()
+        .zip(source)
+        .map(|(path, source)| {
+            Ok::<_, error::Error>((manifest::prepare(path, &plan)?, source, plan.clone()))
+        })
+        .transpose()?;
     if events.interval.is_some() {
         events.plan(&plan)?;
     } else if cli.json {
@@ -91,17 +105,20 @@ async fn run(cli: &Cli, events: Events, summary: &mut transfer::Summary) -> Resu
             println!("{} -> {}", item.remote, item.destination.display());
         }
     }
-    if cli.dry_run {
-        return Ok(());
+    if !cli.dry_run {
+        transfer::download_all(
+            http,
+            plan,
+            jobs,
+            parts,
+            cli.quiet || cli.events.is_some(),
+            events,
+            summary,
+        )
+        .await?;
     }
-    transfer::download_all(
-        http,
-        plan,
-        jobs,
-        parts,
-        cli.quiet || cli.events.is_some(),
-        events,
-        summary,
-    )
-    .await
+    if let Some((path, source, files)) = snapshot {
+        manifest::write(path, source, files, cli.output.clone(), cli.dry_run).await?;
+    }
+    Ok(())
 }

@@ -1,5 +1,5 @@
 //! Civitai reference parsing, model versions and published file variants.
-use super::{Discovery, Provider};
+use super::{Discovery, Provider, Source};
 use crate::{
     cli::{Cli, Repo},
     config::{self, Config},
@@ -227,8 +227,21 @@ pub(super) async fn discover(
         owner: "civitai".into(),
         name: version.id.to_string(),
     };
+    let source = cli.manifest.as_ref().map(|_| Source::Civitai {
+        origin: http.endpoint.origin().ascii_serialization(),
+        model_id: match reference {
+            Reference::Model(id) => Some(id),
+            Reference::Version(..) => None,
+        },
+        version_id: version.id,
+    });
     let files = version.files_for(&base, direct, variants)?;
-    Ok(Discovery { http, repo, files })
+    Ok(Discovery {
+        http,
+        repo,
+        files,
+        source,
+    })
 }
 
 impl Version {
@@ -298,6 +311,7 @@ impl Version {
                 download: Download {
                     url,
                     sha256,
+                    git_blob_oid: None,
                     probe_size: true,
                 },
             });

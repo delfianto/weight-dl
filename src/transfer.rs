@@ -17,6 +17,7 @@ use serde_json::json;
 use std::time::Instant;
 
 use reqwest::Response;
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{io::SeekFrom, path::Path};
 use tokio::{
@@ -107,9 +108,8 @@ async fn download_one(
     if file.download.probe_size {
         file.size = request::probe_size(http, &file, events).await?;
     }
-    let expected = file.download.sha256.as_deref();
     if local_size(&file.destination).await? == Some(file.size)
-        && hash_matches(&file.destination, expected, events).await?
+        && hash_matches(&file.destination, &file, events).await?
     {
         return Ok((Outcome::Skipped, file.size));
     }
@@ -123,7 +123,7 @@ async fn download_one(
         offset = 0;
     }
     if offset == file.size && file.size > 0 {
-        if hash_matches(&part, expected, events).await? {
+        if hash_matches(&part, &file, events).await? {
             fs::rename(part, file.destination).await?;
             return Ok((Outcome::Downloaded, file.size));
         }
@@ -166,7 +166,7 @@ async fn download_one(
         transfer.await?;
     }
     progress.bar.finish_and_clear();
-    if !hash_matches(&part, expected, events).await? {
+    if !hash_matches(&part, &file, events).await? {
         fs::remove_file(&part).await?;
         return Err(Error::HashMismatch(file.remote));
     }
@@ -185,15 +185,28 @@ async fn local_size(path: &Path) -> Result<Option<u64>> {
     }
 }
 
-async fn hash_matches(path: &Path, expected: Option<&str>, events: Events) -> Result<bool> {
-    let Some(expected) = expected else {
-        return Ok(true);
+async fn hash_matches(path: &Path, file: &PlannedFile, events: Events) -> Result<bool> {
+    let (expected, algorithm) = match (&file.download.sha256, &file.download.git_blob_oid) {
+        (Some(sha256), _) => (sha256, "sha256"),
+        (None, Some(oid)) if oid.len() == 40 => (oid, "git_blob_sha1"),
+        (None, Some(oid)) => (oid, "git_blob_sha256"),
+        (None, None) => return Ok(true),
     };
-    events.file("verifying", json!({"algorithm":"sha256"}));
+    events.file("verifying", json!({"algorithm":algorithm}));
     let path = path.to_owned();
+    let size = file.size;
     let digest = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
         let mut input = std::fs::File::open(path)?;
+        if algorithm == "git_blob_sha1" {
+            let mut hash = Sha1::new();
+            hash.update(format!("blob {size}\0"));
+            std::io::copy(&mut input, &mut hash)?;
+            return Ok(format!("{:x}", hash.finalize()));
+        }
         let mut hash = Sha256::new();
+        if algorithm == "git_blob_sha256" {
+            hash.update(format!("blob {size}\0"));
+        }
         std::io::copy(&mut input, &mut hash)?;
         Ok(format!("{:x}", hash.finalize()))
     })

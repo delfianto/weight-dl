@@ -24,6 +24,7 @@ pub struct Download {
     pub url: reqwest::Url,
     pub probe_size: bool,
     pub sha256: Option<String>,
+    pub git_blob_oid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -201,6 +202,7 @@ mod tests {
                 url: "https://example.org/file".parse().unwrap(),
                 probe_size: false,
                 sha256: None,
+                git_blob_oid: None,
             },
         }
     }

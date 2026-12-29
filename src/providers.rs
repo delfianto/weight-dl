@@ -10,11 +10,31 @@ use crate::{
     plan::RemoteFile,
 };
 use reqwest::{Response, StatusCode};
+use serde::Serialize;
 
 pub struct Discovery {
     pub http: Http,
     pub repo: Repo,
     pub files: Vec<RemoteFile>,
+    pub source: Option<Source>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "provider", rename_all = "snake_case")]
+pub enum Source {
+    HuggingFace {
+        origin: String,
+        repository: String,
+        repo_type: RepoType,
+        requested_revision: String,
+        commit: String,
+    },
+    Civitai {
+        origin: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model_id: Option<u64>,
+        version_id: u64,
+    },
 }
 
 pub async fn discover(cli: &Cli, config: &Config, can_prompt: bool) -> Result<Discovery> {

@@ -11,7 +11,7 @@ pub enum Error {
     InvalidRepo(String),
     #[error("Civitai: {0}")]
     Civitai(&'static str),
-    #[error("SHA-256 mismatch for `{0}`")]
+    #[error("content hash mismatch for `{0}`")]
     HashMismatch(String),
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
@@ -19,6 +19,8 @@ pub enum Error {
     InvalidPattern(String),
     #[error("interactive prompt failed: {0}")]
     Prompt(String),
+    #[error("Hub revision metadata did not contain a valid commit ID")]
+    InvalidHubCommit,
     #[error("invalid, repeated or cross-origin pagination link")]
     InvalidPagination,
     #[error("conflicting output or partial file path `{0}`")]

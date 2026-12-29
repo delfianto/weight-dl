@@ -281,6 +281,7 @@ async fn parallel_redirect_strips_cross_origin_auth_and_retries_503() {
                     .parse()
                     .unwrap(),
                 sha256: None,
+                git_blob_oid: None,
                 probe_size: false,
             },
             remote: "model.gguf".into(),
@@ -360,6 +361,7 @@ async fn parallel_resume_continues_from_existing_part_file() {
                     .parse()
                     .unwrap(),
                 sha256: None,
+                git_blob_oid: None,
                 probe_size: false,
             },
             remote: "weights.safetensors".into(),
@@ -415,6 +417,7 @@ async fn resume_rejects_server_ignoring_range_and_preserves_part() {
                     .parse()
                     .unwrap(),
                 sha256: None,
+                git_blob_oid: None,
                 probe_size: false,
             },
             remote: "weights.safetensors".into(),
@@ -480,6 +483,7 @@ async fn wrong_range_total_preserves_partial_file() {
         download: Download {
             url: endpoint.parse().unwrap(),
             sha256: None,
+            git_blob_oid: None,
             probe_size: false,
         },
     };

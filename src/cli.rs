@@ -2,7 +2,8 @@ use crate::error::{Error, Result};
 use clap::Parser;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RepoType {
     Model,
     Dataset,
@@ -54,6 +55,9 @@ pub struct Cli {
     /// Read settings from this TOML file instead of the default config path
     #[arg(long)]
     pub config: Option<PathBuf>,
+    /// Write a JSON snapshot to a new file (with --dry-run, record remote metadata only)
+    #[arg(long, value_name = "PATH")]
+    pub manifest: Option<PathBuf>,
     #[arg(long)]
     pub dry_run: bool,
     #[arg(long)]

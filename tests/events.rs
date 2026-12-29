@@ -10,13 +10,19 @@ use std::{
 };
 
 fn accept(listener: &TcpListener) -> TcpStream {
+    accept_request(listener).0
+}
+
+fn accept_request(listener: &TcpListener) -> (TcpStream, String) {
     let (socket, _) = listener.accept().unwrap();
-    for line in BufReader::new(&socket).lines() {
+    let mut lines = BufReader::new(&socket).lines();
+    let request = lines.next().unwrap().unwrap();
+    for line in lines {
         if line.unwrap().is_empty() {
             break;
         }
     }
-    socket
+    (socket, request)
 }
 
 #[test]
@@ -160,4 +166,163 @@ fn dataset_transfer_reports_gate_after_public_listing() {
     assert!(message.contains("request access"));
     server.join().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn manifests_pin_the_commit_and_distinguish_remote_and_local_snapshots() {
+    use sha2::{Digest, Sha256};
+
+    fn respond(listener: &TcpListener, path: &str, status: &str, body: &[u8]) {
+        let (mut socket, request) = accept_request(listener);
+        assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+        write!(
+            socket,
+            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        socket.write_all(body).unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("weights");
+    std::fs::create_dir(&output_dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let header = br#"{"linear.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let model = [
+        (header.len() as u64).to_le_bytes().as_slice(),
+        header,
+        &[0; 4],
+    ]
+    .concat();
+    // An existing file with the new file's size but different contents.
+    std::fs::write(output_dir.join("model.safetensors"), vec![1; model.len()]).unwrap();
+    let expected_hash = format!("{:x}", Sha256::digest(&model));
+    let hash = expected_hash.clone();
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let config = br#"{"architecture":"test"}"#;
+    let stale_config = br#"{"architecture":"old!"}"#;
+    assert_eq!(config.len(), stale_config.len());
+    std::fs::write(output_dir.join("config.json"), stale_config).unwrap();
+    let server = thread::spawn(move || {
+        use sha1::Sha1;
+        let mut digest = Sha1::new();
+        digest.update(format!("blob {}\0", config.len()));
+        digest.update(config);
+        let config_oid = format!("{:x}", digest.finalize());
+        let info = format!(r#"{{"sha":"{commit}"}}"#);
+        let tree = serde_json::json!([
+            {"type":"file", "path":"sub/model.safetensors", "size":model.len(), "lfs":{"oid":hash}},
+            {"type":"file", "path":"config.json", "size":config.len(), "oid":config_oid},
+        ])
+        .to_string();
+        // Remote-only, successful local, and failed transfer.
+        for attempt in 0..3 {
+            respond(
+                &listener,
+                "/api/models/owner/model/revision/main?expand=sha",
+                "200 OK",
+                info.as_bytes(),
+            );
+            respond(
+                &listener,
+                &format!(
+                    "/api/models/owner/model/tree/{commit}?recursive=true&expand=false&limit=1000"
+                ),
+                "200 OK",
+                tree.as_bytes(),
+            );
+            if attempt == 1 {
+                respond(
+                    &listener,
+                    &format!("/owner/model/resolve/{commit}/sub/model.safetensors"),
+                    "200 OK",
+                    &model,
+                );
+                respond(
+                    &listener,
+                    &format!("/owner/model/resolve/{commit}/config.json"),
+                    "200 OK",
+                    config,
+                );
+            } else if attempt == 2 {
+                respond(
+                    &listener,
+                    &format!("/owner/model/resolve/{commit}/sub/model.safetensors"),
+                    "404 Not Found",
+                    b"",
+                );
+            }
+        }
+    });
+    let run = |name, flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_wdl"))
+            .args([
+                "owner/model",
+                "--all",
+                "-y",
+                "-j",
+                "1",
+                "--quiet",
+                "--endpoint",
+                &endpoint,
+                "--output",
+            ])
+            .arg(&output_dir)
+            .arg("--manifest")
+            .arg(dir.path().join(name))
+            .args(flags)
+            .env_remove("HF_TOKEN")
+            .env_remove("HUGGING_FACE_HUB_TOKEN")
+            .env("HF_HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .output()
+            .unwrap()
+    };
+    let load = |name| {
+        serde_json::from_slice::<Value>(&std::fs::read(dir.path().join(name)).unwrap()).unwrap()
+    };
+
+    let remote = run("remote.json", &["--dry-run"]);
+    assert!(
+        remote.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remote.stderr)
+    );
+    let remote = load("remote.json");
+    assert_eq!(remote["mode"], "remote");
+    assert_eq!(remote["source"]["commit"], commit);
+    assert_eq!(
+        remote["files"]["sub/model.safetensors"]["remote_sha256"],
+        expected_hash
+    );
+    assert!(
+        remote["files"]["sub/model.safetensors"]
+            .get("local")
+            .is_none()
+    );
+
+    let local = run("local.json", &["--events", "jsonl"]);
+    assert!(
+        local.status.success(),
+        "{}",
+        String::from_utf8_lossy(&local.stdout)
+    );
+    let local = load("local.json");
+    let model = &local["files"]["sub/model.safetensors"]["local"];
+    assert_eq!(model["path"], "model.safetensors");
+    assert_eq!(model["verification"], "sha256");
+    assert_eq!(
+        model["inspection"]["details"]["tensors"]["linear.weight"]["dtype"],
+        "F32"
+    );
+    let config = &local["files"]["config.json"]["local"];
+    assert_eq!(config["verification"], "git_blob");
+    assert_eq!(config["inspection"]["details"]["architecture"], "test");
+
+    std::fs::remove_file(output_dir.join("model.safetensors")).unwrap();
+    assert!(!run("failed.json", &[]).status.success());
+    assert!(!dir.path().join("failed.json").exists());
+    server.join().unwrap();
 }

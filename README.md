@@ -109,6 +109,52 @@ skipped.
   the terms or request access and retry after approval. A successful
   `--dry-run` only confirms that the file listing was accessible.
 
+### Model manifests
+
+Use `--manifest PATH` to save a pretty-printed JSON snapshot of the selected
+files. JSON works with ordinary diffs, `jq`, and local LLM tools. The snapshot
+has a schema version and uses remote paths as sorted keys. Give each snapshot
+a new path so you can keep a history of revisions.
+
+```sh
+wdl org/model -y --repo-dir -o models --manifest before.json
+wdl org/model -y --repo-dir -o models --dry-run --quiet --manifest current.json
+
+# Compare origin, revision, and remote files using the same selection.
+diff -u <(jq -S '{source, files: (.files | map_values(del(.local)))}' before.json) \
+        <(jq -S '{source, files: (.files | map_values(del(.local)))}' current.json)
+
+# Inspect one local file by its repository path.
+jq '.files["model.safetensors"].local.inspection.details' before.json
+```
+
+Hugging Face snapshots record the requested revision and resolve it to a
+commit before listing or downloading files. Compare `remote_sha256` for LFS
+weights and `git_blob_oid` for Git files to detect changes even when sizes
+match. Civitai snapshots record the version ID and any published SHA-256.
+With `--dry-run`, wdl writes the requested snapshot using provider metadata
+only. To compare tensor layouts across revisions, take two local snapshots
+and compare the entries under `local.inspection`.
+
+A local snapshot is published atomically after every selected transfer
+succeeds or is skipped. Paths under `local.path` are relative to `--output`.
+When a provider publishes a usable digest, wdl reads the file to verify it,
+including same-size files that are already present. Entries with
+`verification: "size_only"` have only a size check.
+
+- **SafeTensors** includes header metadata and tensor names, dtypes, shapes,
+  and byte offsets relative to the tensor data.
+- **GGUF v2/v3** includes scalar metadata, array types and counts, and the tensor
+  directory with dimensions in GGUF order, quantization types, and offsets.
+- **Selected model configuration and shard index JSON** is embedded. Use
+  `--all` or include config files explicitly if you want architecture settings
+  from a repository's config alongside the weights.
+
+Tensor inspection reads headers without loading tensor values or executing
+model code. Inspection errors on supported formats appear in the entry.
+Other formats get a file inventory. Treat embedded metadata as untrusted
+repository content when feeding a manifest to an agent.
+
 ### Civitai
 
 Use a numeric model ID or a model page to download the primary file from the
@@ -183,7 +229,7 @@ The default is 1s per active file. Lifecycle events are immediate.
   the resumed prefix and can decrease when a failed range is discarded.
   The average rate excludes the prefix. ETA is `null` without a rate.
 - `retry` gives the request's `attempt` and `delay_ms`. A final progress
-  snapshot can precede `verifying` (SHA-256) and the atomic rename.
+  snapshot can precede `verifying` (the file digest check) and the atomic rename.
   Wait for `file_completed` or `file_skipped` before using a file.
 - `file_failed` carries an error `code`. Other files continue. The final
   `completed` counts include failures. A fatal setup error ends with `error`
